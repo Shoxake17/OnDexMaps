@@ -361,7 +361,7 @@ func (s *Server) v2Directions(w http.ResponseWriter, r *http.Request) {
 		v2Fail(w, http.StatusTooManyRequests, devplatform.CodeRateLimited, "marshrutlash band, birozdan keyin urinib ko'ring")
 		return
 	}
-	route, err := s.fetchRoute(r.Context(), fromLat, fromLng, toLat, toLng)
+	route, err := s.fetchRoute(r.Context(), fromLat, fromLng, toLat, toLng, false)
 	if errors.Is(err, errNoRoute) {
 		writeJSON(w, http.StatusOK, map[string]any{"status": "ZERO_RESULTS", "routes": []any{}})
 		return

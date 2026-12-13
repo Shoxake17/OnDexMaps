@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -87,7 +88,72 @@ type osrmResponse struct {
 		DistanceM float64         `json:"distance"`
 		DurationS float64         `json:"duration"`
 		Geometry  json.RawMessage `json:"geometry"`
+		// Legs — faqat `steps=true` so'ralganda o'qiladi (parseSteps),
+		// xom holida hech qachon mijozga ketmaydi.
+		Legs json.RawMessage `json:"legs"`
 	} `json:"routes"`
+}
+
+// osrmLeg — OSRM leg ichidan FAQAT burilish ko'rsatmasi uchun kerakli maydonlar.
+type osrmLeg struct {
+	Steps []struct {
+		Distance float64 `json:"distance"`
+		Name     string  `json:"name"`
+		Maneuver struct {
+			Type     string    `json:"type"`
+			Modifier string    `json:"modifier"`
+			Exit     int       `json:"exit"`
+			Location []float64 `json:"location"`
+		} `json:"maneuver"`
+	} `json:"steps"`
+}
+
+// RouteStep — burilish ko'rsatmasi (ovozli yo'l ko'rsatish uchun): OSRM
+// manevri, u bajariladigan nuqta, keyingi manevrgacha masofa va ko'cha nomi.
+type RouteStep struct {
+	Type      string  `json:"type"`
+	Modifier  string  `json:"modifier,omitempty"`
+	Exit      int     `json:"exit,omitempty"`
+	Lat       float64 `json:"lat"`
+	Lng       float64 `json:"lng"`
+	DistanceM float64 `json:"distance_m"`
+	Name      string  `json:"name,omitempty"`
+}
+
+// maxRouteSteps / maxStepNameRunes — javob hajmi chegaralari.
+const (
+	maxRouteSteps    = 500
+	maxStepNameRunes = 80
+)
+
+// parseSteps — OSRM legs'dan burilish ko'rsatmalari. Buzuq yoki kutilmagan
+// shakl marshrutni buzmaydi: ko'rsatmasiz (nil) qaytadi.
+func parseSteps(raw json.RawMessage) []RouteStep {
+	if len(raw) == 0 {
+		return nil
+	}
+	var legs []osrmLeg
+	if json.Unmarshal(raw, &legs) != nil {
+		return nil
+	}
+	var out []RouteStep
+	for _, leg := range legs {
+		for _, st := range leg.Steps {
+			loc := st.Maneuver.Location
+			if len(loc) < 2 || st.Maneuver.Type == "" || len(out) >= maxRouteSteps {
+				continue
+			}
+			name := []rune(strings.TrimSpace(st.Name))
+			if len(name) > maxStepNameRunes {
+				name = name[:maxStepNameRunes]
+			}
+			out = append(out, RouteStep{
+				Type: st.Maneuver.Type, Modifier: st.Maneuver.Modifier, Exit: st.Maneuver.Exit,
+				Lat: loc[1], Lng: loc[0], DistanceM: st.Distance, Name: string(name),
+			})
+		}
+	}
+	return out
 }
 
 // handleRoute — ikki nuqta orasidagi HAQIQIY yo'l bo'ylab marshrut.
@@ -114,7 +180,10 @@ func (s *Server) handleRoute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	route, err := s.fetchRoute(r.Context(), fromLat, fromLng, toLat, toLng)
+	// steps=true — burilish ko'rsatmalari ham (kuryer ilovasining ovozli
+	// yo'l ko'rsatishi). Ixtiyoriy: sayt ularsiz ishlaydi, javob kichik qoladi.
+	withSteps := r.URL.Query().Get("steps") == "true"
+	route, err := s.fetchRoute(r.Context(), fromLat, fromLng, toLat, toLng, withSteps)
 	if err != nil {
 		if errors.Is(err, errNoRoute) {
 			httpError(w, http.StatusNotFound, "bu ikki nuqta orasida yo'l topilmadi")
@@ -137,9 +206,10 @@ type routeResult struct {
 	DistanceM float64         `json:"distance_m"`
 	DurationS float64         `json:"duration_s"`
 	Geometry  json.RawMessage `json:"geometry"`
+	Steps     []RouteStep     `json:"steps,omitempty"`
 }
 
-func (s *Server) fetchRoute(ctx context.Context, fromLat, fromLng, toLat, toLng float64) (*routeResult, error) {
+func (s *Server) fetchRoute(ctx context.Context, fromLat, fromLng, toLat, toLng float64, withSteps bool) (*routeResult, error) {
 	// Koordinatalar QAT'IY sonli qiymatlardan (parseCoord orqali
 	// tekshirilgan) hosil bo'ladi — URL'ga foydalanuvchi matni
 	// TO'G'RIDAN-TO'G'RI hech qachon qo'shilmaydi.
@@ -150,7 +220,7 @@ func (s *Server) fetchRoute(ctx context.Context, fromLat, fromLng, toLat, toLng 
 		"overview":     {"full"},
 		"geometries":   {"geojson"},
 		"alternatives": {"false"},
-		"steps":        {"false"},
+		"steps":        {strconv.FormatBool(withSteps)},
 	}.Encode()
 
 	ctx, cancel := context.WithTimeout(ctx, routeHTTPTimeout)
@@ -195,9 +265,13 @@ func (s *Server) fetchRoute(ctx context.Context, fromLat, fromLng, toLat, toLng 
 	}
 
 	best := parsed.Routes[0]
-	return &routeResult{
+	res := &routeResult{
 		DistanceM: best.DistanceM,
 		DurationS: best.DurationS,
 		Geometry:  best.Geometry,
-	}, nil
+	}
+	if withSteps {
+		res.Steps = parseSteps(best.Legs)
+	}
+	return res, nil
 }
