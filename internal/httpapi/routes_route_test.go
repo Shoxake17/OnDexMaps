@@ -179,3 +179,71 @@ func TestRouteHasDedicatedStricterRateLimit(t *testing.T) {
 		t.Error("/v1/route rate-limit ishlamadi")
 	}
 }
+
+// steps=true — OSRM burilishlari o'z shaklimizda (type/modifier/exit/nuqta/
+// masofa/nom) qaytadi; xom OSRM maydonlari (intersections, geometry) sizmaydi.
+// steps so'ralmasa OSRM'ga steps=false ketadi va javobda steps yo'q.
+func TestRouteStepsOptIn(t *testing.T) {
+	var gotSteps string
+	osrm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotSteps = r.URL.Query().Get("steps")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":"Ok","routes":[{"distance":900,"duration":120,
+			"geometry":{"type":"LineString","coordinates":[[71.22,41.00],[71.23,41.01]]},
+			"legs":[{"steps":[
+				{"distance":300,"name":"Navoiy ko'chasi","intersections":[{"secret":"x"}],
+				 "maneuver":{"type":"depart","location":[71.22,41.00]}},
+				{"distance":450,"name":"","maneuver":{"type":"turn","modifier":"right","location":[71.225,41.003]}},
+				{"distance":150,"name":"Bobur","maneuver":{"type":"roundabout","modifier":"straight","exit":2,"location":[71.228,41.007]}},
+				{"distance":0,"name":"","maneuver":{"type":"arrive","location":[71.23,41.01]}},
+				{"distance":5,"maneuver":{"type":"turn"}}
+			]}]}]}`))
+	}))
+	defer osrm.Close()
+	cfg := baseCfg()
+	cfg.OSRMURL = osrm.URL
+	h := testServer(t, cfg)
+
+	w := do(h, "GET", "/v1/route?from_lat=41.00&from_lng=71.22&to_lat=41.01&to_lng=71.23&steps=true", "")
+	if w.Code != http.StatusOK || gotSteps != "true" {
+		t.Fatalf("kod %d, osrm steps=%q: %s", w.Code, gotSteps, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "intersections") || strings.Contains(w.Body.String(), "secret") {
+		t.Fatalf("xom OSRM maydoni sizdi: %s", w.Body.String())
+	}
+	var got routeResult
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Steps) != 4 { // joylashuvsiz bosqich tashlanadi
+		t.Fatalf("bosqichlar: %+v", got.Steps)
+	}
+	if s := got.Steps[1]; s.Type != "turn" || s.Modifier != "right" || s.Lat != 41.003 || s.Lng != 71.225 || s.DistanceM != 450 {
+		t.Errorf("burilish noto'g'ri: %+v", s)
+	}
+	if s := got.Steps[2]; s.Type != "roundabout" || s.Exit != 2 || s.Name != "Bobur" {
+		t.Errorf("aylanma noto'g'ri: %+v", s)
+	}
+
+	w = do(h, "GET", "/v1/route?from_lat=41.00&from_lng=71.22&to_lat=41.01&to_lng=71.23", "")
+	if w.Code != http.StatusOK || gotSteps != "false" || strings.Contains(w.Body.String(), `"steps"`) {
+		t.Fatalf("steps so'ralmaganda: osrm=%q %s", gotSteps, w.Body.String())
+	}
+}
+
+// Buzuq legs marshrutni buzmaydi — faqat ko'rsatmasiz qaytadi.
+func TestRouteBadStepsStillReturnsRoute(t *testing.T) {
+	osrm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"code":"Ok","routes":[{"distance":10,"duration":2,
+			"geometry":{"type":"LineString","coordinates":[[71.22,41.00],[71.23,41.01]]},
+			"legs":[{"steps":["internal osrm detail"]}]}]}`))
+	}))
+	defer osrm.Close()
+	cfg := baseCfg()
+	cfg.OSRMURL = osrm.URL
+	h := testServer(t, cfg)
+	w := do(h, "GET", "/v1/route?from_lat=41.00&from_lng=71.22&to_lat=41.01&to_lng=71.23&steps=true", "")
+	if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "internal osrm detail") {
+		t.Fatalf("kod %d: %s", w.Code, w.Body.String())
+	}
+}
